@@ -1,0 +1,80 @@
+// api/images.js — Server-side Google Custom Search image lookup
+// Returns { images: string[] }
+// Protected: origin check · bot filter · 20 req/IP/min rate limit
+
+import { rateLimit, getClientIP, isBot, checkOrigin } from '../lib/rateLimit.js';
+
+export default async function handler(req, res) {
+  res.setHeader('Access-Control-Allow-Origin',  process.env.ALLOWED_ORIGIN || '*');
+  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  if (req.method === 'OPTIONS') return res.status(200).end();
+  if (req.method !== 'POST')   return res.status(405).end();
+
+  // ── Guards ───────────────────────────────────────────────────────────────
+  if (!checkOrigin(req))  return res.status(403).json({ error: 'Forbidden' });
+  if (isBot(req))         return res.status(403).json({ error: 'Forbidden' });
+
+  const ip = getClientIP(req);
+  const rl = rateLimit(ip, { windowMs: 60_000, max: 20 }); // 20/min per IP
+  if (!rl.ok) {
+    return res.status(429).json({
+      error:   'rate_limited',
+      message: `Too many requests — try again in ${Math.ceil(rl.waitSec / 60)} min.`,
+    });
+  }
+
+  const GOOGLE_KEY = process.env.GOOGLE_KEY;
+  const GOOGLE_CX  = process.env.GOOGLE_CX;
+  if (!GOOGLE_KEY || !GOOGLE_CX) return res.status(200).json({ images: [] });
+
+  const { productName } = req.body || {};
+  if (!productName || typeof productName !== 'string' || !productName.trim()) {
+    return res.status(400).json({ images: [] });
+  }
+
+  const name = productName.trim().slice(0, 200);
+  const queries = [
+    `${name} official product photo`,
+    `${name} product image`,
+  ];
+
+  const JUNK = [
+    'shutterstock','getty','istockphoto','alamy','dreamstime',
+    'depositphotos','stock.adobe','pexels','123rf','placeholder',
+  ];
+  const isJunk = u => !u || JUNK.some(d => u.toLowerCase().includes(d));
+
+  const seen   = new Set();
+  const images = [];
+
+  for (const q of queries) {
+    if (images.length >= 5) break;
+    try {
+      const url = new URL('https://www.googleapis.com/customsearch/v1');
+      url.searchParams.set('key',        GOOGLE_KEY);
+      url.searchParams.set('cx',         GOOGLE_CX);
+      url.searchParams.set('q',          q);
+      url.searchParams.set('searchType', 'image');
+      url.searchParams.set('num',        '5');
+      url.searchParams.set('imgType',    'photo');
+      url.searchParams.set('imgSize',    'large');
+      url.searchParams.set('safe',       'active');
+
+      const r = await fetch(url.toString(), { signal: AbortSignal.timeout(5000) });
+      const d = await r.json();
+      if (d.error) continue;
+
+      for (const item of (d.items || [])) {
+        if (images.length >= 5) break;
+        const link = item.link;
+        if (link && !isJunk(link) && !seen.has(link)) {
+          seen.add(link);
+          images.push(link);
+        }
+      }
+    } catch (e) { /* timeout — skip */ }
+  }
+
+  return res.status(200).json({ images });
+}
